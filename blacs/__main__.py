@@ -551,12 +551,21 @@ class BlacsServer(ZMQServer):
         """Return what BLACS is doing: whether it is requesting shots from runmanager
         (`requesting_shots`), its status text (`status`), the shot it is running
         (`shot_path`, shared-drive agnostic, and `shot_id`, None for its local override
-        shot), and why it stopped requesting shots (`error`, or None).
-
-        Use it to see whether the apparatus is running shots, which one, or why it
-        stopped. It answers during a shot and changes nothing; BLACS takes no command
-        that acts on the apparatus, which stays with its operator."""
+        shot), why it stopped requesting shots (`error`, or None), and whether
+        the Local override field is filled in (`local_override_configured`)."""
         return self.blacs.shot_executor.get_status_snapshot()
+
+    def handle_set_requesting_shots(self, enabled: bool):
+        """Set the Request shots button. Enabling acknowledges a recoverable error.
+        If the shot loop has exited on an error, enabling raises until BLACS is
+        restarted. BLACS can run the configured local override when the runmanager
+        queue is empty or paused, or runmanager is unreachable. Disabling stops future
+        requests. An exchange already in progress can still hand BLACS a shot, and
+        shots already taken finish and report as usual.
+        Read `get_status` to check the current state."""
+        if not isinstance(enabled, bool):
+            raise TypeError('enabled must be a boolean')
+        self.blacs.shot_executor.requesting_shots = enabled
 
 
 def exit_if_port_in_use(exp_config):

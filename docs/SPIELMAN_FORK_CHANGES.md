@@ -104,12 +104,12 @@ bare filepath is a malformed request and comes back as an exception, so BLACS
 accepts no pushed shots. If upstream changes the old submission handler, do not
 merge that push-based behavior back in.
 
-`handle_get_status` is the only command, and must stay the only one: it returns
-`ShotExecutor.get_status_snapshot()` so a runmanager user can see what this
-apparatus is doing. Enabling requests, clearing the error that stopped them,
-restarting a device and aborting a shot stay with the operator here. Because
-the handler dispatches whatever `handle_` method it finds, adding one puts that
-command on the wire.
+`handle_get_status` returns `ShotExecutor.get_status_snapshot()` so a
+runmanager user can see what this apparatus is doing. The
+`handle_set_requesting_shots` command sets the **Request shots** button through
+the same Qt setter as the window. Enabling requests acknowledges a recoverable
+error. A fatal shot-loop exit requires restarting BLACS. Abort and device
+restart are available in the BLACS window.
 
 `BlacsServer` is given the BLACS it reports on and is built at the end of
 `BLACS.__init__`, just before the window is shown; upstream builds its

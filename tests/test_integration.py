@@ -16,11 +16,12 @@ import threading
 import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import labscript_utils.h5_lock  # must precede h5py, as it does in BLACS itself
 import h5py
-from qtutils.qt.QtWidgets import QApplication
+from qtutils.qt.QtWidgets import QApplication, QCheckBox, QLineEdit
 
 import fixtures
 from runmanager.__main__ import RunManager, RunmanagerServer
@@ -614,6 +615,42 @@ class LocalOverrideTests(IntegrationFixture, unittest.TestCase):
 
 class RequestShotsOffTests(IntegrationFixture, unittest.TestCase):
     """With Request shots off, BLACS takes up no new shot."""
+
+    def test_remote_requests_and_local_controls_share_readback(self):
+        ui = self.executor._ui
+        ui.shot_request_button = QCheckBox()
+        ui.shot_request_button.toggled.connect(self.executor._toggle_request_shots)
+        ui.local_override_lineEdit = QLineEdit()
+        ui.local_override_lineEdit.textChanged.connect(self.executor._update_local_override)
+
+        client = self.status_client
+        self.assertIn('set_requesting_shots', client.request('describe')['commands'])
+        with self.assertRaisesRegex(TypeError, 'enabled must be a boolean'):
+            client.set_requesting_shots('false')
+        self.assertFalse(client.get_status()['requesting_shots'])
+        self.assertFalse(client.get_status()['local_override_configured'])
+
+        ui.local_override_lineEdit.setText('override.h5')
+        self.assertTrue(client.get_status()['local_override_configured'])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for enabled in (True, False):
+                future = pool.submit(client.set_requesting_shots, enabled)
+                while not future.done():
+                    QApplication.instance().processEvents()
+                    time.sleep(0.005)
+                future.result()
+                self.assertEqual(ui.shot_request_button.isChecked(), enabled)
+                self.assertEqual(client.get_status()['requesting_shots'], enabled)
+
+        ui.shot_request_button.click()
+        self.assertTrue(client.get_status()['requesting_shots'])
+        self.executor.stop_requesting_shots('Device failed')
+        status = client.get_status()
+        self.assertFalse(status['requesting_shots'])
+        self.assertFalse(ui.shot_request_button.isChecked())
+        self.assertEqual(status['error'], 'Device failed')
+        ui.local_override_lineEdit.clear()
+        self.assertFalse(client.get_status()['local_override_configured'])
 
     def test_no_shot_is_taken_up_while_not_requesting_shots(self):
         queued = self.make_shot_file('shot_a.h5')

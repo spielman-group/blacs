@@ -89,8 +89,7 @@ class ShotExecutor:
         self.BLACS = BLACS
         self.last_opened_shots_folder = BLACS.exp_config.get('paths', 'experiment_shot_storage')
         self._manager_running = True
-        # Requesting shots always starts off: enabling hardware execution is a
-        # deliberate act at this BLACS, never something a restart resumes.
+        # A restart requires a fresh decision to enable hardware execution.
         self._requesting_shots = False
         self.master_pseudoclock = self.BLACS.connection_table.master_pseudoclock
         self._runmanager_request_client = RunmanagerClient()
@@ -101,6 +100,7 @@ class ShotExecutor:
         # Why requests were stopped, read from outside this class so a runmanager
         # user who is not at BLACS can be shown it.
         self.local_error = None
+        self._restart_required = False
         # The outcome of the shot just run, held until an exchange carries it to
         # runmanager, and the id of the running shot.
         self._pending_outcome = None
@@ -116,9 +116,8 @@ class ShotExecutor:
         self._ui.local_override_browse_button.clicked.connect(
             self.browse_local_override
         )
-        self._ui.local_override_lineEdit.textChanged.connect(
-            self._ui.local_override_lineEdit.setToolTip
-        )
+        self._update_local_override(self._ui.local_override_lineEdit.text())
+        self._ui.local_override_lineEdit.textChanged.connect(self._update_local_override)
 
         elide_label(self._ui.shot_status, self._ui.shot_status_verticalLayout, Qt.ElideRight)
         elide_label(self._ui.running_shot_name, self._ui.shot_status_verticalLayout, Qt.ElideLeft)
@@ -137,8 +136,7 @@ class ShotExecutor:
         self.manager.start()
 
     def get_save_data(self):
-        # Whether shots are requested is left out on purpose: enabling hardware
-        # execution is a deliberate act at this BLACS, not a saved state.
+        # A restart requires a fresh decision to enable hardware execution.
         return {'last_opened_shots_folder': self.last_opened_shots_folder,
                 'local_override_path': str(self._ui.local_override_lineEdit.text()).strip(),
                }
@@ -173,6 +171,8 @@ class ShotExecutor:
     def requesting_shots(self,value):
         value = bool(value)
         if value:
+            if self._restart_required:
+                raise RuntimeError(self.local_error)
             # Asking for shots again acknowledges whatever stopped them. Nothing is
             # re-checked first: the per-device check made when the shot is
             # programmed stays the final authority.
@@ -182,16 +182,25 @@ class ShotExecutor:
             self._ui.shot_request_button.setChecked(value)
 
     @inmain_decorator(True)
-    def stop_requesting_shots(self, reason):
+    def stop_requesting_shots(self, reason, *, restart_required=False):
         """Stop asking for shots because something here needs attention.
 
         Every shot that does not complete comes through here, so the reason is
         kept and shown here and to a runmanager user who cannot see this window.
         It is called from the shot loop but runs on the GUI thread, so recording
         the reason and stopping requests are one step: an operator asking for
-        shots in between would otherwise clear the reason."""
+        shots in between would otherwise clear the reason. A fatal loop exit
+        locks the shot controls until BLACS restarts."""
         self.local_error = str(reason)
+        if restart_required:
+            self._restart_required = True
+            self._ui.shot_request_button.setEnabled(False)
+            self._ui.shot_abort_button.setEnabled(False)
         self.requesting_shots = False
+
+    def _update_local_override(self, path):
+        self._local_override_configured = bool(path.strip())
+        self._ui.local_override_lineEdit.setToolTip(path)
 
     def browse_local_override(self):
         shot_file = file_dialogs.open_file(
@@ -437,12 +446,9 @@ class ShotExecutor:
             self._ui.running_shot_name.setText('')
 
     def get_status_snapshot(self):
-        """Report what this BLACS is doing, for a runmanager user to read.
+        """Report what this BLACS is doing without waiting for the GUI thread.
 
-        Read-only and read without the GUI thread, so a busy BLACS still
-        answers. It changes nothing: the gate on hardware execution, the error
-        that closed it, and Abort stay with the operator at this apparatus. The
-        status text and shot come from one read of the value ``set_status``
+        The status text and shot come from one read of the value ``set_status``
         publishes, so they cannot describe two statuses. The shot's path is
         shared-drive agnostic, as an outcome's is."""
         status = self.published_status
@@ -453,6 +459,7 @@ class ShotExecutor:
             'shot_id': status.shot_id,
             'shot_path': path_to_agnostic(shot_path) if shot_path else None,
             'error': self.local_error,
+            'local_override_configured': self._local_override_configured,
         }
 
     @inmain_decorator(wait_for_return=True)
@@ -488,13 +495,13 @@ class ShotExecutor:
             self._manage()
         except Exception:
             self._logger.exception('Shot execution stopped on an unhandled error.')
-            # Raise in a thread for visibility, as for a failed shot.
-            zprocess.raise_exception_in_thread(sys.exc_info())
             self.stop_requesting_shots(
-                'Shot execution stopped on an unhandled error; restart BLACS')
+                'Shot execution stopped on an unhandled error; restart BLACS',
+                restart_required=True,
+            )
             self.set_status("Shot execution stopped\nSee the log; restart BLACS")
-            # No loop is left to read an abort.
-            inmain(self._ui.shot_abort_button.setEnabled, False)
+            # Raise in a thread after the shot controls are locked.
+            zprocess.raise_exception_in_thread(sys.exc_info())
         finally:
             # In a finally so an unhandled error cannot strand a held outcome.
             self._deliver_or_name_held_outcome()

@@ -19,11 +19,7 @@ DEFAULT_PORT = 42517
 
 
 class BlacsClient(ZMQClient):
-    """A client of a BLACS server.
-
-    BLACS answers questions and takes no orders: its server offers ``hello``
-    and ``get_status``, and nothing that changes what the apparatus does.
-    """
+    """A client of a BLACS server."""
 
     server = 'blacs'
     default_port = DEFAULT_PORT
@@ -39,6 +35,12 @@ class BlacsClient(ZMQClient):
             ``shot_path`` of the shot it is running, the path
             shared-drive-agnostic, ``shot_id`` None for a local override shot
             and both None when no shot is running; and ``error``, why BLACS
-            stopped requesting shots, or None.
+            stopped requesting shots, or None. ``local_override_configured``
+            indicates whether the Local override field is filled in.
         """
         return self.request('get_status')
+
+    def set_requesting_shots(self, enabled: bool):
+        """Set the Request shots button. Enabling can run the configured local
+        override. Disabling stops future requests and lets shots already taken finish."""
+        self.request('set_requesting_shots', enabled)

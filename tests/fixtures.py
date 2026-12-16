@@ -128,6 +128,7 @@ def make_executor(ui=None, blacs=None, logger_name='test.shot_executor'):
     executor._logger = logging.getLogger(logger_name)
     executor._manager_running = False
     executor._requesting_shots = False
+    executor._local_override_configured = False
     executor._pending_outcome = None
     executor._current_shot_id = None
     executor._next_rep_index = {}
@@ -135,6 +136,7 @@ def make_executor(ui=None, blacs=None, logger_name='test.shot_executor'):
     executor.notify_queue = queue.Queue()
     executor._runmanager_request_error_logged = False
     executor.local_error = None
+    executor._restart_required = False
     executor.published_status = PublishedStatus('', None, None)
     executor.last_opened_shots_folder = ''
     executor.master_pseudoclock = None

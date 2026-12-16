@@ -287,10 +287,14 @@ named shot, not requesting shots, or stopped with the reason. The light's
 tooltip adds BLACS's own activity and, for a shot under way, its path and
 identifier.
 
-Both are informational only. Apart from answering a ``hello`` ping,
-``get_status`` is the only command BLACS's server serves, and that is
-deliberate: enabling requests, clearing what stopped them, restarting a device
-and aborting a shot all stay with the operator standing at the apparatus.
+The light and text are informational. BLACS's remote interface also offers
+``set_requesting_shots(enabled)``, which sets **Request shots** in the BLACS
+window. Enabling requests acknowledges a recoverable error. A fatal shot-loop
+exit requires restarting BLACS. With requests off, a shot already taken can
+finish and report its outcome. An exchange already in progress can still hand
+BLACS a shot. Read ``get_status`` for the current switch state and whether a local
+override is configured. Abort and device restart are available in the BLACS
+window.
 
 Default shots and the local override shot
 -----------------------------------------

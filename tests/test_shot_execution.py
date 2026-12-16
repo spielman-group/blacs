@@ -11,6 +11,7 @@ import types
 import unittest
 
 import zprocess
+from qtutils.qt.QtWidgets import QCheckBox
 
 from fixtures import make_executor
 
@@ -132,9 +133,12 @@ def failing_manage():
 
 
 class LocalErrorLatchTests(unittest.TestCase):
-    def test_a_shot_loop_that_dies_stops_requests_and_says_why(self):
+    def test_a_shot_loop_that_dies_blocks_requests_until_restart(self):
         executor = make_executor()
-        executor._requesting_shots = True
+        button = QCheckBox()
+        executor._ui.shot_request_button = button
+        button.toggled.connect(executor._toggle_request_shots)
+        executor.requesting_shots = True
         executor._manage = failing_manage
         shot_execution.zprocess = types.SimpleNamespace(
             raise_exception_in_thread=lambda info: None
@@ -144,8 +148,15 @@ class LocalErrorLatchTests(unittest.TestCase):
         finally:
             shot_execution.zprocess = zprocess
 
-        self.assertFalse(executor.requesting_shots)
-        self.assertIn('Shot execution stopped', executor.local_error)
+        stopped = executor.get_status_snapshot()
+        self.assertFalse(stopped['requesting_shots'])
+        self.assertIn('restart BLACS', stopped['error'])
+        with self.assertRaisesRegex(RuntimeError, 'restart BLACS'):
+            executor.requesting_shots = True
+        button.click()
+        self.assertFalse(button.isEnabled())
+        self.assertFalse(button.isChecked())
+        self.assertEqual(executor.get_status_snapshot(), stopped)
 
 
 if __name__ == '__main__':
