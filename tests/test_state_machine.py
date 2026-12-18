@@ -115,6 +115,13 @@ class CleanupWorker(Worker):
             log.write(event)
 
 
+class StartupFailureWorker(CleanupWorker):
+    def init(self):
+        if not (Path(self.directory) / 'connection-restored').exists():
+            raise RuntimeError('The camera could not initialize')
+        super().init()
+
+
 class RaisingWorker(CleanupWorker):
     def shutdown(self):
         super().shutdown()
@@ -233,16 +240,17 @@ class WorkerCleanupTests(unittest.TestCase):
     def make_directory(self):
         return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
-    def test_remote_tab_restart_waits_until_idle_and_rebuilds_the_workers(self):
+    def test_remote_tab_restart_recovers_a_fatal_startup_error_when_blacs_is_idle(self):
         from blacs.client import BlacsClient
         from fixtures import BlacsServer, make_executor
 
+        directory = self.make_directory()
         tab = CleanupTab(DragDropTabWidget(), {
             'device_name': 'camera', 'connection_table': ConnectionTable(),
-            'worker': CleanupWorker, 'directory': self.make_directory(),
+            'worker': StartupFailureWorker, 'directory': directory,
         })
         self.addCleanup(tab.close_tab)
-        wait_until(lambda: tab.workers['main'][1] and tab.state == 'idle')
+        wait_until(lambda: tab.state == 'fatal error')
         executor = make_executor()
         app = types.SimpleNamespace(
             tablist={'camera': tab, 'plugin: panel': object()},
@@ -256,41 +264,44 @@ class WorkerCleanupTests(unittest.TestCase):
         client = BlacsClient(host='127.0.0.1', port=port, timeout=2)
         pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
 
-        def call(command, **arguments):
-            future = pool.submit(client.request, command, **arguments)
+        def call(command, *arguments):
+            future = pool.submit(command, *arguments)
             wait_until(future.done, timeout=3)
             return future.result()
 
-        self.assertEqual(call('list_tabs'), [
+        self.assertEqual(call(client.list_tabs), [
             {'tab_name': 'camera', 'kind': 'device'},
             {'tab_name': 'plugin: panel', 'kind': 'plugin'},
         ])
         with self.assertRaises(ValueError):
-            call('restart_tab', tab_name='plugin: panel')
-        call('set_requesting_shots', enabled=True)
+            call(client.restart_tab, 'plugin: panel')
+        call(client.set_requesting_shots, True)
         with self.assertRaisesRegex(RuntimeError, 'Turn off Request shots'):
-            call('restart_tab', tab_name='camera')
+            call(client.restart_tab, 'camera')
         self.assertTrue(executor._begin_shot_exchange())
-        call('set_requesting_shots', enabled=False)
+        call(client.set_requesting_shots, False)
         with self.assertRaisesRegex(RuntimeError, 'current shot'):
-            call('restart_tab', tab_name='camera')
+            call(client.restart_tab, 'camera')
         executor._shot_in_flight = False
 
-        tab.run_job('fail_job')
-        wait_until(lambda: tab.state == 'idle' and tab.error_message)
-        error = call('get_tab_error', tab_name='camera')
-        self.assertIn('RuntimeError', error['message'])
-        self.assertIn('RuntimeError', error['current'][0]['traceback'])
+        startup = call(client.get_tab_status, 'camera')
+        self.assertEqual(startup['state'], 'fatal error')
+        self.assertTrue(startup['can_restart'])
+        error = call(client.get_tab_error, 'camera')
+        self.assertIn('The camera could not initialize', error['message'])
+        self.assertIn('The camera could not initialize', error['current'][0]['traceback'])
         self.assertEqual(error['current'][0]['worker'], 'main')
+        self.assertEqual(error['current'][0]['operation'], 'init')
 
-        accepted = call('restart_tab', tab_name='camera')
+        (directory / 'connection-restored').touch()
+        accepted = call(client.restart_tab, 'camera')
         self.assertEqual(accepted['restart_state'], 'restarting')
-        wait_until(lambda: call('get_tab_status', tab_name='camera')['ready'])
-        done = call('get_tab_status', tab_name='camera')
+        wait_until(lambda: call(client.get_tab_status, 'camera')['ready'])
+        done = call(client.get_tab_status, 'camera')
         self.assertEqual(done['restart_id'], accepted['restart_id'])
         self.assertEqual(done['restart_state'], 'ready')
-        self.assertEqual(call('get_tab_error', tab_name='camera'), {'message': None, 'current': []})
-        self.assertFalse(call('get_status')['requesting_shots'])
+        self.assertEqual(call(client.get_tab_error, 'camera'), {'message': None, 'current': []})
+        self.assertFalse(call(client.get_status)['requesting_shots'])
 
     def test_unconfirmed_exit_keeps_the_controls_and_blocks_replacement_until_retry(self):
         directory = self.make_directory()
@@ -340,6 +351,9 @@ class WorkerCleanupTests(unittest.TestCase):
         wait_until(lambda: tab.result is None)
         self.assertIn('RuntimeError', tab._ui.error_message.toPlainText())
         self.assertEqual(tab.state, 'idle')
+        self.assertIn('A worker method failed', tab.get_error_snapshot()['current'][0]['traceback'])
+        tab._ui.button_close.click()
+        self.assertEqual(tab.get_error_snapshot(), {'message': None, 'current': []})
         tab.run_job('missing_method')
         wait_until(lambda: tab.state == 'fatal error')
         self.assertIn('missing_method', tab.error_message)

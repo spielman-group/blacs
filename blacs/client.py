@@ -44,3 +44,19 @@ class BlacsClient(ZMQClient):
         """Set the Request shots button. Enabling can run the configured local
         override. Disabling stops future requests and lets shots already taken finish."""
         self.request('set_requesting_shots', enabled)
+
+    def list_tabs(self) -> list[dict[str, str]]:
+        """Return the exact names and kinds of the BLACS tabs."""
+        return self.request('list_tabs')
+
+    def get_tab_status(self, tab_name: str) -> dict[str, object]:
+        """Return the device state, readiness, and latest restart attempt."""
+        return self.request('get_tab_status', tab_name)
+
+    def get_tab_error(self, tab_name: str) -> dict[str, object]:
+        """Return the current error display and the device's traceback records."""
+        return self.request('get_tab_error', tab_name)
+
+    def restart_tab(self, tab_name: str) -> dict[str, object]:
+        """Start a device restart and return its ID and initial status."""
+        return self.request('restart_tab', tab_name)
