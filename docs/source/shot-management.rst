@@ -296,6 +296,24 @@ BLACS a shot. Read ``get_status`` for the current switch state and whether a loc
 override is configured. Abort and device restart are available in the BLACS
 window.
 
+Remote device tabs
+~~~~~~~~~~~~~~~~~~
+
+Use ``list_tabs`` for the exact tab names and whether each tab is a device or
+plugin. ``get_tab_status(tab_name)`` reports the device mode, activity, error
+indicator, readiness, and latest restart attempt. ``get_tab_error(tab_name)``
+returns the current display text, including an unresponsive warning, and any
+current traceback records. Their source distinguishes worker tracebacks from
+BLACS-side exceptions, which can include receive or decode errors. Dismissing
+an error or successfully rebuilding the tab clears the old traceback.
+
+Turn off **Request shots** and wait until the current shot finishes before
+calling ``restart_tab(tab_name)``. The command starts the same restart as the
+tab's button. It returns the restart ID and current state. Poll
+``get_tab_status`` for that ID to see whether the restart is ``ready`` or
+``failed``. BLACS waits for confirmed worker exit before replacing workers.
+The restart reaches ``ready`` after the replacement tab initializes successfully.
+
 Default shots and the local override shot
 -----------------------------------------
 

@@ -15,6 +15,9 @@ import sys
 import logging
 import queue
 import threading
+import traceback
+from collections import deque
+from datetime import UTC, datetime
 from html import escape
 import os
 
@@ -88,6 +91,10 @@ class Tab(WorkersMixin):
         self._not_responding_error_message = ''
         self._error = ''
         self._error_html = None
+        self._current_errors = deque(maxlen=8)
+        if not restart:
+            self._restart_id = 0
+            self._restart_state = None
         self._state = ''
         self._time_of_last_state_change = time.time()
         self.not_responding_for = 0
@@ -253,6 +260,8 @@ class Tab(WorkersMixin):
         #print self._error
         if message != self._error:
             self._error = message
+            if not message:
+                self._current_errors.clear()
             self._update_error_and_tab_icon()
     
     @inmain_decorator(True)
@@ -421,6 +430,8 @@ class Tab(WorkersMixin):
 
     def _worker_job_finished(self, success, message):
         if not success:
+            worker, operation = self._statemachine._job[:2]
+            self._record_error('worker', message, worker=worker, operation=operation)
             now = time.strftime('%a %b %d, %H:%M:%S ', time.localtime())
             self.error_message += ('Exception in worker - %s:<br />' % now +
                                   "<FONT COLOR='#ff0000'>%s</FONT><br />" %
@@ -428,6 +439,9 @@ class Tab(WorkersMixin):
         self.hide_not_responding_error_until = 0
 
     def _worker_fatal_error(self, message):
+        self._record_error('blacs', message)
+        if self._restart_state == 'initializing':
+            self._restart_state = 'failed'
         now = time.strftime('%a %b %d, %H:%M:%S ', time.localtime())
         self.error_message += ('Fatal exception in main process - %s:<br /> ' % now +
                               "<FONT COLOR='#ff0000'>%s</FONT><br />" %
@@ -438,6 +452,46 @@ class Tab(WorkersMixin):
         yield self.queue_work(worker_name, 'init', *self._worker_run_args(worker_name, workerargs))
         if self.error_message:
             raise Exception('Device failed to initialise')
+
+    def _record_error(self, source, text, *, worker=None, operation=None, has_traceback=True):
+        length = 32 * 1024
+        record = {
+            'timestamp': datetime.now(UTC).isoformat(),
+            'source': source,
+            'worker': worker,
+            'operation': operation,
+            'traceback': text[-length:] if has_traceback else None,
+            'message': None if has_traceback else text[-length:],
+            'truncated': len(text) > length,
+        }
+        self._current_errors.append(record)
+
+    @property
+    def restart_in_progress(self):
+        """Whether this tab is terminating or initializing workers for a restart."""
+        return self._restart_state in ('restarting', 'initializing')
+
+    def get_status_snapshot(self):
+        """Return the tab state and the latest restart attempt for the remote interface."""
+        has_error = bool(self._error or self._current_errors or self._not_responding_error_message)
+        return {
+            'mode': self.mode,
+            'state': self.state,
+            'has_error': has_error,
+            'unresponsive_for': self.not_responding_for,
+            'ready': self.mode == MODE_MANUAL and self.state == 'idle'
+            and not self.restart_in_progress and not has_error,
+            'can_restart': self._ui is not None and self._ui.button_restart.isEnabled()
+            and self.mode == MODE_MANUAL and not self.restart_in_progress
+            and self.state in ('idle', 'stopped', 'fatal error') and not self._blacs_quitting,
+            'restart_id': self._restart_id or None,
+            'restart_state': self._restart_state,
+        }
+
+    def get_error_snapshot(self):
+        """Return the current plain-text display and the tracebacks behind it."""
+        message = self._ui.error_message.toPlainText().strip() if self._ui is not None else ''
+        return {'message': message or None, 'current': list(self._current_errors)}
                
     @define_state(MODE_MANUAL|MODE_BUFFERED|MODE_TRANSITION_TO_BUFFERED|MODE_TRANSITION_TO_MANUAL,True)  
     def _timeout_add(self,delay,execute_timeout):
@@ -570,6 +624,8 @@ class Tab(WorkersMixin):
         inmain_later(self._stopped, self._end_workers())
 
     def _stopped(self, stopped):
+        if self.restart_in_progress:
+            self._restart_state = 'failed'
         self.state = 'stopped' if stopped else 'fatal error'
         self._ui.button_close.setEnabled(False)
         if stopped:
@@ -597,31 +653,53 @@ class Tab(WorkersMixin):
                     'Click Restart to retry termination. Once termination is confirmed, '
                     'BLACS starts replacement workers and initialises the device.'
                 )
+            self._record_error('blacs', message, has_traceback=False)
             self.error_message += escape(message) + '<br />'
         self._ui.button_stop.setEnabled(True)
         self._ui.button_restart.setEnabled(True)
 
     def restart(self,*args):
+        if self.restart_in_progress:
+            return
+        self._restart_id += 1
+        self._restart_state = 'restarting'
         self._notify_restart_receivers()
         self._ui.button_stop.setEnabled(False)
         self._ui.button_restart.setEnabled(False)
         self._shut_down_workers_then(self._restart_after_shutdown)
 
     def _restart_after_shutdown(self):
-        self.close_workers()
-        self.logger.info('***RESTART***')
-        self.settings['saved_data'] = self.get_all_save_data()
-        self._restart_thread = inthread(self.continue_restart)
+        try:
+            self.close_workers()
+            self.logger.info('***RESTART***')
+            self.settings['saved_data'] = self.get_all_save_data()
+            self._restart_thread = inthread(self.continue_restart)
+        except Exception:
+            self._restart_failed(traceback.format_exc())
+            raise
         
     def continue_restart(self):
         """Called in a thread for the stages of restarting that may be blocking, so as to
         not block the main thread. Calls subsequent GUI operations in the main thread once
         finished blocking."""
-        if self.finalise_workers():
-            self._output_box.shutdown()
-            inmain(self.finalise_restart)
+        try:
+            if self.finalise_workers():
+                self._output_box.shutdown()
+                inmain(self.finalise_restart)
+            else:
+                inmain(self._stopped, False)
+        except Exception:
+            inmain(self._restart_failed, traceback.format_exc())
+            raise
+
+    def _restart_failed(self, message):
+        self._restart_state = 'failed'
+        self._record_error('blacs', message)
+        warning = '<br />Device restart failed. See the BLACS log.<br />'
+        if self._ui is None:
+            self._error += warning
         else:
-            inmain(self._stopped, False)
+            self.error_message += warning
         
     def clean_ui_on_restart(self):
         # Clean up UI
@@ -656,6 +734,13 @@ class Tab(WorkersMixin):
         self.notebook.setCurrentWidget(self._ui)
         self._applied_tab_icon_and_colour = None
         self.set_tab_icon_and_colour()
+        self._restart_state = 'initializing'
+        self._finish_restart()
+
+    @define_state(MODE_MANUAL, True)
+    def _finish_restart(self):
+        # This state follows the initialization jobs queued while rebuilding the tab.
+        self._restart_state = 'failed' if self._error else 'ready'
             
         # If BLACS is waiting on this tab for something, tell it to abort!
         # self.BLACS.current_queue.put('abort')

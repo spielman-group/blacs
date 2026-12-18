@@ -91,6 +91,8 @@ class ShotExecutor:
         self._manager_running = True
         # A restart requires a fresh decision to enable hardware execution.
         self._requesting_shots = False
+        self._shot_in_flight = False
+        self._remote_restart_tab = None
         self.master_pseudoclock = self.BLACS.connection_table.master_pseudoclock
         self._runmanager_request_client = RunmanagerClient()
         self._runmanager_request_error_logged = False
@@ -159,7 +161,11 @@ class ShotExecutor:
         self._manager_running = value
         
     def _toggle_request_shots(self,checked):
-        self.requesting_shots = checked
+        try:
+            self.requesting_shots = checked
+        except RuntimeError as error:
+            self._ui.shot_request_button.setChecked(False)
+            self._logger.warning('%s', error)
 
     @property
     @inmain_decorator(True)
@@ -173,6 +179,8 @@ class ShotExecutor:
         if value:
             if self._restart_required:
                 raise RuntimeError(self.local_error)
+            if self._remote_restart_tab is not None and self._remote_restart_tab.restart_in_progress:
+                raise RuntimeError('Wait for the device tab restart to finish before requesting shots.')
             # Asking for shots again acknowledges whatever stopped them. Nothing is
             # re-checked first: the per-device check made when the shot is
             # programmed stays the final authority.
@@ -180,6 +188,26 @@ class ShotExecutor:
         self._requesting_shots = value
         if value != self._ui.shot_request_button.isChecked():
             self._ui.shot_request_button.setChecked(value)
+
+    @inmain_decorator(True)
+    def restart_tab(self, tab):
+        """Start the normal device restart between shots with the request switch off."""
+        if self._requesting_shots or self._shot_in_flight:
+            raise RuntimeError('Turn off Request shots and wait for the current shot to finish.')
+        if self._remote_restart_tab is not None and self._remote_restart_tab.restart_in_progress:
+            raise RuntimeError('Wait for the device tab restart already in progress.')
+        if not tab.get_status_snapshot()['can_restart']:
+            raise RuntimeError('The device tab is busy or unavailable.')
+        tab.restart()
+        self._remote_restart_tab = tab
+        return tab.get_status_snapshot()
+
+    @inmain_decorator(True)
+    def _begin_shot_exchange(self):
+        # Admit the offer before sending the request so a late switch-off cannot
+        # make an in-flight shot look idle to remote restart.
+        self._shot_in_flight = self._requesting_shots
+        return self._shot_in_flight
 
     @inmain_decorator(True)
     def stop_requesting_shots(self, reason, *, restart_required=False):
@@ -551,7 +579,7 @@ class ShotExecutor:
                 runmanager_answered = self.runmanager_alive()
                 # Read after the probe, which can take a while: unticking Request
                 # shots during it stops the request that follows.
-                request_shot = self.requesting_shots
+                request_shot = self._begin_shot_exchange()
                 if runmanager_answered:
                     # The only request for a shot, made between shots with the last
                     # outcome in hand. Runmanager's reclaim relies on it: asking from
@@ -568,7 +596,7 @@ class ShotExecutor:
                     runmanager_pending = response['state'] == PROVIDER_PENDING
                 self._current_shot_id = shot_id
 
-                if not agnostic_path and self.requesting_shots and not runmanager_pending:
+                if not agnostic_path and request_shot and self.requesting_shots and not runmanager_pending:
                     local_override_path = str(
                         inmain(self._ui.local_override_lineEdit.text)
                     ).strip()
@@ -978,4 +1006,6 @@ class ShotExecutor:
                 zprocess.raise_exception_in_thread(sys.exc_info())
                 self.stop_requesting_shots('Error in shot execution')
                 self.set_status("Error in shot execution\nRequests stopped")
+            finally:
+                self._shot_in_flight = False
         logger.info('Stopping')

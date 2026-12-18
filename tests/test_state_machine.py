@@ -12,6 +12,7 @@
 #                                                                   #
 #####################################################################
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -231,6 +233,65 @@ class WorkerCleanupTests(unittest.TestCase):
     def make_directory(self):
         return Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def test_remote_tab_restart_waits_until_idle_and_rebuilds_the_workers(self):
+        from blacs.client import BlacsClient
+        from fixtures import BlacsServer, make_executor
+
+        tab = CleanupTab(DragDropTabWidget(), {
+            'device_name': 'camera', 'connection_table': ConnectionTable(),
+            'worker': CleanupWorker, 'directory': self.make_directory(),
+        })
+        self.addCleanup(tab.close_tab)
+        wait_until(lambda: tab.workers['main'][1] and tab.state == 'idle')
+        executor = make_executor()
+        app = types.SimpleNamespace(
+            tablist={'camera': tab, 'plugin: panel': object()},
+            shot_executor=executor, exiting=False,
+        )
+        with socket.socket() as free:
+            free.bind(('127.0.0.1', 0))
+            port = free.getsockname()[1]
+        server = BlacsServer(app, port=port, bind_address='tcp://127.0.0.1')
+        self.addCleanup(server.shutdown)
+        client = BlacsClient(host='127.0.0.1', port=port, timeout=2)
+        pool = self.enterContext(ThreadPoolExecutor(max_workers=1))
+
+        def call(command, **arguments):
+            future = pool.submit(client.request, command, **arguments)
+            wait_until(future.done, timeout=3)
+            return future.result()
+
+        self.assertEqual(call('list_tabs'), [
+            {'tab_name': 'camera', 'kind': 'device'},
+            {'tab_name': 'plugin: panel', 'kind': 'plugin'},
+        ])
+        with self.assertRaises(ValueError):
+            call('restart_tab', tab_name='plugin: panel')
+        call('set_requesting_shots', enabled=True)
+        with self.assertRaisesRegex(RuntimeError, 'Turn off Request shots'):
+            call('restart_tab', tab_name='camera')
+        self.assertTrue(executor._begin_shot_exchange())
+        call('set_requesting_shots', enabled=False)
+        with self.assertRaisesRegex(RuntimeError, 'current shot'):
+            call('restart_tab', tab_name='camera')
+        executor._shot_in_flight = False
+
+        tab.run_job('fail_job')
+        wait_until(lambda: tab.state == 'idle' and tab.error_message)
+        error = call('get_tab_error', tab_name='camera')
+        self.assertIn('RuntimeError', error['message'])
+        self.assertIn('RuntimeError', error['current'][0]['traceback'])
+        self.assertEqual(error['current'][0]['worker'], 'main')
+
+        accepted = call('restart_tab', tab_name='camera')
+        self.assertEqual(accepted['restart_state'], 'restarting')
+        wait_until(lambda: call('get_tab_status', tab_name='camera')['ready'])
+        done = call('get_tab_status', tab_name='camera')
+        self.assertEqual(done['restart_id'], accepted['restart_id'])
+        self.assertEqual(done['restart_state'], 'ready')
+        self.assertEqual(call('get_tab_error', tab_name='camera'), {'message': None, 'current': []})
+        self.assertFalse(call('get_status')['requesting_shots'])
+
     def test_unconfirmed_exit_keeps_the_controls_and_blocks_replacement_until_retry(self):
         directory = self.make_directory()
         tab = CleanupTab(DragDropTabWidget(), {
@@ -251,6 +312,7 @@ class WorkerCleanupTests(unittest.TestCase):
                 self.assertNotIn('Worker processes stopped', tab._ui.error_message.toPlainText())
                 tab._ui.button_restart.click()
                 wait_until(lambda: not tab._restart_thread.is_alive())
+                self.assertEqual(tab.get_status_snapshot()['restart_state'], 'failed')
                 self.assertGreaterEqual(tab.notebook.indexOf(tab._ui), 0)
                 self.assertTrue(tab._ui.button_restart.isEnabled())
                 text = tab._ui.error_message.toPlainText()
@@ -261,8 +323,10 @@ class WorkerCleanupTests(unittest.TestCase):
                 tab.remote_process_client = None
         tab._ui.button_restart.click()
         wait_until(lambda: not tab._restart_thread.is_alive()
-                   and tab.workers['main'][1] and tab.state == 'idle')
+                   and tab.get_status_snapshot()['ready'])
         self.assertEqual((directory / 'hardware').read_text(), 'ara')
+        self.assertEqual(tab.get_status_snapshot()['restart_state'], 'ready')
+        self.assertEqual(tab.get_error_snapshot()['current'], [])
 
     def test_a_method_error_returns_none_but_a_missing_method_is_fatal(self):
         tab = CleanupTab(DragDropTabWidget(), {

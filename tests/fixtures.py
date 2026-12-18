@@ -128,6 +128,8 @@ def make_executor(ui=None, blacs=None, logger_name='test.shot_executor'):
     executor._logger = logging.getLogger(logger_name)
     executor._manager_running = False
     executor._requesting_shots = False
+    executor._shot_in_flight = False
+    executor._remote_restart_tab = None
     executor._local_override_configured = False
     executor._pending_outcome = None
     executor._current_shot_id = None

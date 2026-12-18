@@ -40,7 +40,7 @@ WINDOWS = platform.system() == 'Windows'
 SHOT_STOP_TIMEOUT = 30
 
 # No splash update for Qt - the splash code has already imported it:
-from qtutils import inmain_later, inthread, UiLoader
+from qtutils import inmain_decorator, inmain_later, inthread, UiLoader
 import qtutils.icons  # import has side-effects we rely on
 from qtutils.qt.QtCore import QTimer, Qt, qVersion
 from qtutils.qt.QtGui import QColor, QPalette
@@ -106,6 +106,7 @@ from labscript_utils.plugins import MenuContext, PluginManager
 from labscript_profile import hostname
 from blacs.client import DEFAULT_PORT
 from blacs.shot_execution import ShotExecutor
+from blacs.tab_base_classes import Tab
 from labscript_utils import device_registry
 from blacs.front_panel_settings import FrontPanelSettings
 from blacs.notifications import Notifications
@@ -566,6 +567,42 @@ class BlacsServer(ZMQServer):
         if not isinstance(enabled, bool):
             raise TypeError('enabled must be a boolean')
         self.blacs.shot_executor.requesting_shots = enabled
+
+    @inmain_decorator(True)
+    def handle_list_tabs(self):
+        """List the tab_name and kind (device or plugin) of each BLACS tab."""
+        return [
+            {'tab_name': name, 'kind': 'device' if isinstance(tab, Tab) else 'plugin'}
+            for name, tab in sorted(self.blacs.tablist.items())
+        ]
+
+    def _device_tab(self, tab_name):
+        tab = self.blacs.tablist.get(tab_name)
+        if not isinstance(tab, Tab):
+            raise ValueError(f'Unknown device tab {tab_name!r}. Read list_tabs.')
+        return tab
+
+    @inmain_decorator(True)
+    def handle_get_tab_status(self, tab_name: str):
+        """Return device mode, activity, readiness, and latest restart_id and restart_state.
+        A restart is ready only after replacement workers initialize. Restart states
+        are restarting, initializing, ready, failed, or None before any attempt."""
+        return self._device_tab(tab_name).get_status_snapshot()
+
+    @inmain_decorator(True)
+    def handle_get_tab_error(self, tab_name: str):
+        """Read the device tab's current plain-text error and unresponsive warning.
+        Current traceback records identify worker or BLACS as the source."""
+        return self._device_tab(tab_name).get_error_snapshot()
+
+    @inmain_decorator(True)
+    def handle_restart_tab(self, tab_name: str):
+        """Start the device tab's usual Restart action with Request shots off and BLACS
+        idle. Return its status with the restart_id. Poll get_tab_status to check the
+        outcome of that attempt."""
+        if self.blacs.exiting:
+            raise RuntimeError('BLACS is shutting down.')
+        return self.blacs.shot_executor.restart_tab(self._device_tab(tab_name))
 
 
 def exit_if_port_in_use(exp_config):
